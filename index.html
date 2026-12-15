@@ -53491,8 +53491,10 @@ class SetupPanel {
  *   buzzer     the flight computer's own buzzer: on exactly when the firmware drives it (the same signal as the
  *              ring on the board render), at the firmware's tone. MLT-8530 (LCSC C94599): passive, resonant
  *              frequency 2.7 kHz per its LCSC page; fc_app.c drives it at TONE_NORMAL_HZ 2700 or TONE_LOW_HZ 1000.
- *   motor      ignition crackle, then a roar that follows the motor's own thrust curve and fades with distance
- *   charges    a pop when the drogue or main e-match actually burns
+ *   motor      ignition, then a steady roar that follows the motor's own thrust curve and fades with distance
+ *   woosh      after burnout, the rush of air past the rocket, following its real airspeed
+ *   charges    a small pop when the drogue or main e-match actually burns
+ *   chutes     a fabric "fwump" and a short flutter when each parachute actually opens
  *   landing    a soft thud at touchdown
  *
  * Starts muted (browsers only allow sound after a click anyway). Nothing plays while the sim is paused.
@@ -53538,17 +53540,21 @@ class SimSound {
     this.buzzOsc.connect(buzzLp).connect(this.buzzGain).connect(this.master);
     this.buzzOsc.start();
 
-    /* motor roar: low rumble plus a hiss, both from noise; distance closes the lowpass */
+    /* motor roar: a deep rumble plus a softer mid rush, both from noise; distance closes the lowpass */
     const roarSrc = ctx.createBufferSource(); roarSrc.buffer = buf; roarSrc.loop = true;
-    this.roarLp = ctx.createBiquadFilter(); this.roarLp.type = "lowpass"; this.roarLp.frequency.value = 4000;
+    this.roarLp = ctx.createBiquadFilter(); this.roarLp.type = "lowpass"; this.roarLp.frequency.value = 900; this.roarLp.Q.value = 0.5;
     this.roarGain = ctx.createGain(); this.roarGain.gain.value = 0;
     roarSrc.connect(this.roarLp).connect(this.roarGain).connect(this.master);
-    /* crackle: high noise whose level jumps around every frame */
-    const crackSrc = ctx.createBufferSource(); crackSrc.buffer = buf; crackSrc.loop = true; crackSrc.loopStart = 0.7;
-    const crackHp = ctx.createBiquadFilter(); crackHp.type = "highpass"; crackHp.frequency.value = 2500;
-    this.crackGain = ctx.createGain(); this.crackGain.gain.value = 0;
-    crackSrc.connect(crackHp).connect(this.crackGain).connect(this.master);
-    roarSrc.start(); crackSrc.start(0, 0.7);
+    const rushSrc = ctx.createBufferSource(); rushSrc.buffer = buf; rushSrc.loop = true;
+    this.rushBp = ctx.createBiquadFilter(); this.rushBp.type = "bandpass"; this.rushBp.frequency.value = 1400; this.rushBp.Q.value = 0.6;
+    this.rushGain = ctx.createGain(); this.rushGain.gain.value = 0;
+    rushSrc.connect(this.rushBp).connect(this.rushGain).connect(this.master);
+    /* woosh: air rushing past, a band of noise that rises in pitch with airspeed */
+    const wooshSrc = ctx.createBufferSource(); wooshSrc.buffer = buf; wooshSrc.loop = true;
+    this.wooshBp = ctx.createBiquadFilter(); this.wooshBp.type = "bandpass"; this.wooshBp.frequency.value = 500; this.wooshBp.Q.value = 0.9;
+    this.wooshGain = ctx.createGain(); this.wooshGain.gain.value = 0;
+    wooshSrc.connect(this.wooshBp).connect(this.wooshGain).connect(this.master);
+    roarSrc.start(); rushSrc.start(0, 0.5); wooshSrc.start(0, 1.1);
   }
 
   /* a short burst of filtered noise with a low thump under it */
@@ -53567,6 +53573,31 @@ class SimSound {
     o.connect(og).connect(this.master); o.start(t); o.stop(t + dur * 1.5 + 0.05);
   }
 
+  /* a parachute opening: a swell of low cloth noise with a quick flutter, and a soft thump as it catches */
+  _chute(level) {
+    const ctx = this.ctx, t = ctx.currentTime, dur = 0.9;
+    const src = ctx.createBufferSource(); src.buffer = this.noise;
+    const f = ctx.createBiquadFilter(); f.type = "bandpass"; f.frequency.setValueAtTime(900, t);
+    f.frequency.exponentialRampToValueAtTime(260, t + dur); f.Q.value = 0.8;
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t); env.gain.exponentialRampToValueAtTime(level, t + 0.12);
+    env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    /* flutter: the cloth snapping as it fills, 16 Hz slowing to 7 Hz */
+    const flut = ctx.createGain(); flut.gain.value = 0.6;
+    const lfo = ctx.createOscillator(); lfo.type = "triangle";
+    lfo.frequency.setValueAtTime(16, t); lfo.frequency.linearRampToValueAtTime(7, t + dur);
+    const depth = ctx.createGain(); depth.gain.value = 0.4;
+    lfo.connect(depth).connect(flut.gain);
+    src.connect(f).connect(flut).connect(env).connect(this.master);
+    src.start(t, Math.random()); src.stop(t + dur + 0.05); lfo.start(t); lfo.stop(t + dur + 0.05);
+    const o = ctx.createOscillator(); o.type = "sine";
+    o.frequency.setValueAtTime(120, t + 0.1); o.frequency.exponentialRampToValueAtTime(55, t + 0.45);
+    const og = ctx.createGain();
+    og.gain.setValueAtTime(0.0001, t); og.gain.setValueAtTime(0.0001, t + 0.1);
+    og.gain.exponentialRampToValueAtTime(level * 0.9, t + 0.16); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
+    o.connect(og).connect(this.master); o.start(t); o.stop(t + 0.65);
+  }
+
   /* Called every animation frame. sim: the FlightSim (or null), running: not paused and not replaying. */
   update(sim, running) {
     if (!this.ctx || this.muted) { this._track(sim); return; }
@@ -53574,7 +53605,8 @@ class SimSound {
     if (!sim || !running) {
       this.buzzGain.gain.setTargetAtTime(0, t, 0.005);
       this.roarGain.gain.setTargetAtTime(0, t, 0.05);
-      this.crackGain.gain.setTargetAtTime(0, t, 0.05);
+      this.rushGain.gain.setTargetAtTime(0, t, 0.05);
+      this.wooshGain.gain.setTargetAtTime(0, t, 0.05);
       this._track(sim);
       return;
     }
@@ -53594,15 +53626,23 @@ class SimSound {
     const F = thr && tf >= 0 ? thr.force(tf) : 0;
     const peak = this._peak(thr);
     const level = peak > 0 ? Math.sqrt(F / peak) : 0;
-    this.roarGain.gain.setTargetAtTime(0.55 * level * near, t, 0.03);
-    this.roarLp.frequency.setTargetAtTime(250 + 5000 * near, t, 0.05);
-    const crack = level > 0 ? (tf < 0.4 ? 0.5 : 0.18) * level * near * (Math.random() < 0.35 ? 1 : 0.15) : 0;
-    this.crackGain.gain.setTargetAtTime(crack, t, 0.004);
+    /* a steady roar: the motor's level, eased in and out so burnout tails off instead of cutting */
+    this.roarGain.gain.setTargetAtTime(0.9 * level * near, t, level > 0 ? 0.06 : 0.25);
+    this.roarLp.frequency.setTargetAtTime(200 + 700 * near, t, 0.1);
+    this.rushGain.gain.setTargetAtTime(0.35 * level * near, t, level > 0 ? 0.06 : 0.3);
+    /* woosh: air past the rocket, from its airspeed; it carries on after burnout and fades as it slows */
+    const v = sim.flying && sim.body ? sim.body.airspeed || 0 : 0;
+    const vn = Math.min(1, v / 220);
+    const nearW = 1 / (1 + dist / 500);
+    this.wooshGain.gain.setTargetAtTime(0.5 * vn * vn * nearW, t, 0.12);
+    this.wooshBp.frequency.setTargetAtTime(250 + 1100 * vn, t, 0.12);
     /* one-off events */
     const w = this._track(sim);
-    if (w.ignition) this._bang(0.6, 0.35, 70, 600);
-    if (w.drogue) this._bang(0.25 + 0.6 * near, 0.18, 90, 900);
-    if (w.main) this._bang(0.25 + 0.6 * near, 0.18, 90, 900);
+    if (w.ignition) this._bang(0.5, 0.3, 70, 400);
+    if (w.drogue) this._bang(0.1 + 0.3 * near, 0.12, 90, 900);
+    if (w.main) this._bang(0.1 + 0.3 * near, 0.12, 90, 900);
+    if (w.drogueOpen) this._chute(0.3 + 0.4 * nearW);
+    if (w.mainOpen) this._chute(0.35 + 0.45 * nearW);
     if (w.landed) this._bang(0.15 + 0.3 * near, 0.12, 55, 3000);
   }
 
@@ -53622,6 +53662,7 @@ class SimSound {
       drogue: sim.drogueFiredAt !== null && sim.drogueFiredAt !== undefined,
       main: sim.mainFiredAt !== null && sim.mainFiredAt !== undefined,
       landed: !!sim.landedFlag,
+      drogueOpen: !!sim.drogueOut, mainOpen: !!sim.mainOut,
     } : null;
     const was = this.watch;
     this.watch = now;
@@ -53631,6 +53672,8 @@ class SimSound {
       drogue: now.drogue && !was.drogue,
       main: now.main && !was.main,
       landed: now.landed && !was.landed && now.launched,
+      drogueOpen: now.drogueOpen && !was.drogueOpen,
+      mainOpen: now.mainOpen && !was.mainOpen,
     };
   }
 }
