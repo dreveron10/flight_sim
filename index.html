@@ -50873,6 +50873,8 @@ class Boards {
   phoneSettings() { return this._json(this.ex.sim_gs_settings_json()); }
   /** Change one setting from the phone: { ok, text, value } (the world runs while the handheld waits for the answer) */
   phoneSet(key, value) { const r = this._json(this.ex.sim_gs_phone_set(key | 0, value | 0)); this._afterRun(); return r; }
+  /** The handheld's message on screen now (its toast), or "" */
+  toast() { return this._cstr(this.ex.sim_gs_toast()); }
   /** Time passes with the rocket switched off (or before its first power-on). */
   idle(ms) { this.ex.sim_fc_until(ms >>> 0); this.refresh(); this._afterRun(); }
 }
@@ -51654,9 +51656,36 @@ class FlightSim {
     return this._ack(a.ok, a.ok ? (cmd === FC_CMD.SET ? "saved" : "ok") : a.text, { value: a.value });
   }
 
-  /** ARM / DISARM command from the ground station. */
+  /**
+   * ARM / DISARM, done on the handheld as a person does it (gs_ui.c pad_input): BACK until the PAD screen, then SEL
+   * held 2 s to arm, or one SEL press to disarm. The handheld's firmware decides whether the hold may start and sends
+   * the command; the rocket's firmware checks it again. Nothing here talks to the rocket.
+   * A generator: each yield asks the caller to let some world time pass (the page lets one frame pass, the tests a
+   * short step). Returns { ok, text } with the handheld's own message.
+   */
+  *armOnHandheld(on) {
+    const b = this.opts.boards;
+    if (!b) return on ? this._cmd(FC_CMD.ARM, 0, 0, "armed") : this._cmd(FC_CMD.DISARM, 0, 0, "disarmed");   /* flight logic alone: no handheld */
+    const PAD = 1, HOLD_S = 2.0;
+    const press = function* (name, s) {
+      b.gsButton(name, true);
+      const t0 = this.t; while (this.t - t0 < s) yield;
+      b.gsButton(name, false);
+      const t1 = this.t; while (this.t - t1 < 0.1) yield;
+    }.bind(this);
+    for (let k = 0; k < 10 && b.gs.screen !== PAD; k++) yield* press("back", 0.1);
+    if (b.gs.screen !== PAD) return this._ack(false, "handheld: could not reach the PAD screen");
+    if (this.armed === on) return this._ack(true, on ? "armed (already)" : "disarmed (already)");
+    yield* press("select", on ? HOLD_S + 0.3 : 0.1);
+    const t0 = this.t; while (this.t - t0 < 0.5 && this.armed !== on) yield;   /* the answer, then the next packet */
+    const toast = b.toast ? b.toast() : "";
+    return this._ack(this.armed === on, toast || (this.armed === on ? (on ? "armed" : "disarmed") : "no change"));
+  }
+
+  /** The same, all at once: lets the world run in short steps until the handheld is done (tests, scripts). */
   arm(on) {
-    return on ? this._cmd(FC_CMD.ARM, 0, 0, "armed") : this._cmd(FC_CMD.DISARM, 0, 0, "disarmed");
+    const g = this.armOnHandheld(on);
+    for (;;) { const r = g.next(); if (r.done) return r.value; this.step(0.02); }
   }
 
   /** Light the motor. The world does not care whether the computer is armed. */
@@ -53990,14 +54019,21 @@ const SIM_FAULT_BOXES = [
   ["f-accel", "accelDead"], ["f-gyro", "gyroFrozen"], ["f-pyrobatt", "weakPyroBattery"], ["f-short", "shortedMatch"],
 ];
 
-/* The Arm button is a stand-in for the ground station's ARM command. What it
- * shows always comes from the firmware, which can refuse, or arm itself. */
+/* The Arm button works the handheld's own buttons (PAD screen, SEL held 2 s; one SEL press disarms), as a person
+ * would: the handheld's firmware sends the command and the rocket's firmware decides. What it shows always comes
+ * from the firmware, which can refuse, or arm itself. */
+let armJob = null;
+function stepArmJob() {
+  if (!armJob) return;
+  const r = armJob.next();
+  if (r.done) { armJob = null; syncSimButtons(r.value.ok ? "" : `ARM ${r.value.text}`); }
+}
 function syncSimButtons(note) {
   if (!sim) return;
   const armed = sim.armed;
-  $("btn-arm").textContent = armed ? "Disarm" : "Arm";
+  $("btn-arm").textContent = armJob ? "On the handheld: SEL held" : armed ? "Disarm" : "Arm";
   $("btn-arm").classList.toggle("on", armed);
-  $("btn-arm").disabled = sim.tLaunch !== null;
+  $("btn-arm").disabled = sim.tLaunch !== null || !!armJob;
   $("btn-launch").disabled = sim.tLaunch !== null;
   if (note !== undefined) simNote = note;
   const t = sim.truth();
@@ -54016,6 +54052,7 @@ let simNote = "";
 function resetSim() {
   readSite();
   if (sim) sim.powerOff();          /* the board's flash keeps its flights, like a real power cycle */
+  if (armJob) { armJob = null; boards.gsButton("select", false); boards.gsButton("back", false); }   /* let go of the handheld */
   boardLog.list = null; boardLog.open = null; boardLog.data = null; boardLog.sentName = null;
   sim = new FlightSim(profile, site, onFrame, { boards });
   sim.faults.packetLossPct = parseInt($("loss").value, 10);
@@ -54087,6 +54124,7 @@ function loop(ts) {
   let dt = Math.min(0.1, (ts - lastTs) / 1000);
   lastTs = ts;
   if (!paused && sim) sim.step(dt * speed);
+  if (!paused) stepArmJob();
   if (sim && !replay) syncSimButtons();
   /* The rocket's own record is named by the handheld's firmware (it sends the name while armed). The phone link is
    * read-only, so the phone no longer sends one. */
@@ -55047,8 +55085,10 @@ function wire() {
   });
   $("btn-arm").addEventListener("click", () => {
     if (!sim) return;
-    const ack = sim.arm(!sim.armed);
-    syncSimButtons(ack.ok ? "" : `ARM ${ack.text}`);
+    if (armJob) return;
+    armJob = sim.armOnHandheld(!sim.armed);
+    stepArmJob();
+    syncSimButtons();
   });
   $("btn-launch").addEventListener("click", () => {
     if (sim && sim.launch()) {
